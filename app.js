@@ -2,22 +2,144 @@
 const $=s=>document.querySelector(s), view=$("#view");
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]);
 const uid=()=>globalThis.crypto?.randomUUID?.()??Date.now()+"-"+Math.random().toString(36).slice(2);
-const KEY="personalai-web-data-v1";
 const blank=()=>({tasks:[],notes:[],messages:[]});
 let state=blank(), route="home", liveTab="weather", token="", busy=false, photo=null, toastTimer, clockTimer, liveRequest=0;
 let cityQuery="", newsQuery="", timezone=Intl.DateTimeFormat().resolvedOptions().timeZone||"UTC";
 let weatherResult="", newsResult="";
 function clean(input){
   if(!input||!["tasks","notes","messages"].every(k=>Array.isArray(input[k]))) throw Error("Not a Personal AI backup.");
-  const keep=(list,fn)=>list.slice(0,1500).map(fn);
-  return {tasks:keep(input.tasks,x=>({id:uid(),text:String(x.text??"").slice(0,1000),done:!!x.done})),
-    notes:keep(input.notes,x=>({id:uid(),title:String(x.title??"").slice(0,150),body:String(x.body??"").slice(0,12000)})),
-    messages:keep(input.messages,x=>({role:x.role==="user"?"user":"assistant",text:String(x.text??"").slice(0,30000),model:String(x.model??"").slice(0,80)}))};
+  const keep=(list,fn)=>list.map(fn);
+  return {tasks:keep(input.tasks,x=>({id:uid(),text:String(x.text??""),done:!!x.done})),
+    notes:keep(input.notes,x=>({id:uid(),title:String(x.title??""),body:String(x.body??"")})),
+    messages:keep(input.messages,x=>({role:x.role==="user"?"user":"assistant",text:String(x.text??""),model:String(x.model??"").slice(0,80)}))};
 }
-try{const raw=localStorage.getItem(KEY);if(raw)state=clean(JSON.parse(raw));}catch{setTimeout(()=>toast("Saved data could not be loaded."),100);}
-function save(){try{localStorage.setItem(KEY,JSON.stringify(state));}catch{toast("Storage is full or unavailable. Export a backup in Settings.");}}
+const IDLE_MS=5*60*1000;
+let vaultKey=null,vaultSalt=null,recordRaw=null,locked=true,authBusy=false,locking=false,epoch=0,lastActivity=0,idleTimer=null;
+let writeQueue=Promise.resolve(),storageError="",lockNotice="",readError="",networkRequests=new Set();
+function status(message){storageError=message;const n=$("#storageStatus");if(n){n.textContent=message;n.hidden=!message;}}
+function refreshRecord(){
+ try{recordRaw=PersonalVault.read();readError="";}
+ catch{readError="Browser storage is not available. Open the HTTPS app in Safari with storage enabled.";}
+}
+refreshRecord();
+function lockScreen(){
+ const exists=recordRaw!==null;
+ if(readError||!PersonalVault.available())return `<section class="panel lock-panel"><div class="lock-icon">🔒</div><h1>Secure storage unavailable</h1><p class="warning">${esc(readError||"Open your Personal AI HTTPS website in Safari. This app will not save private data without encryption.")}</p><button class="primary" data-action="retry-vault">Try again</button></section>`;
+ const notice=lockNotice||"";
+ return `<section class="panel lock-panel"><div class="lock-icon" aria-hidden="true">🔒</div><h1>${exists?"Personal AI is locked":"Protect your Personal AI"}</h1>
+ <p>${exists?"Enter your vault password to unlock your chats, notes and tasks.":"Create a vault password. Existing saved chats, tasks and notes will be encrypted on this device."}</p>
+ ${notice?`<p class="warning">${esc(notice)}</p>`:""}
+ <form id="vaultForm" class="fields"><div><label for="vaultPassword">${exists?"Vault password":"Create password"}</label><input id="vaultPassword" type="password" autocomplete="${exists?"current-password":"new-password"}" autocapitalize="off" spellcheck="false" maxlength="128" ${exists?"":"minlength='12'"} required ${authBusy||locking?"disabled":""}></div>
+ ${exists?"":'<div><label for="vaultConfirm">Confirm password</label><input id="vaultConfirm" type="password" autocomplete="new-password" autocapitalize="off" spellcheck="false" minlength="12" maxlength="128" required></div><p class="hint">Use a unique passphrase of at least 12 characters (four or more random words recommended). There is no password recovery. Save it securely.</p>'}
+ <p id="vaultStatus" class="status" role="status"></p><button class="primary" type="submit" ${authBusy||locking?"disabled":""}>${locking?"Finishing encrypted save…":authBusy?"Please wait…":exists?"Unlock":"Create encrypted vault"}</button></form>
+ ${exists?`<button class="ghost tiny" data-action="reset-vault" ${authBusy||locking?"disabled":""}>Forgot password? Reset vault</button>`:""}
+ <p class="hint">Data is encrypted on this device. Auto-lock: 5 minutes of inactivity. No password is sent to a server.</p></section>`;
+}
+function isCurrent(session){return !locked&&session===epoch;}
+function activity(){
+ if(locked)return;
+ if(Date.now()-lastActivity>=IDLE_MS&&lastActivity){void lockVault("Locked after inactivity.");return;}
+ lastActivity=Date.now();clearTimeout(idleTimer);
+ idleTimer=setTimeout(()=>void lockVault("Locked after 5 minutes of inactivity."),IDLE_MS);
+}
+function sessionReady(opened){
+ state=clean(opened.data);vaultKey=opened.key;vaultSalt=opened.salt;locked=false;
+ epoch++;route="home";liveTab="weather";lockNotice="";lastActivity=0;activity();render();
+}
+async function authenticate(){
+ if(authBusy||locking||!locked||readError||!PersonalVault.available())return;
+ const field=$("#vaultPassword"),confirmation=$("#vaultConfirm"),password=field.value;
+ const exists=recordRaw!==null,original=recordRaw,session=++epoch;
+ if(!password||password.length>128||(!exists&&(password.length<12||password!==confirmation?.value))){$("#vaultStatus").textContent="Use at least 12 characters and enter the same password twice.";return;}
+ authBusy=true;render();
+ try{
+  let opened;
+  if(exists){
+   opened=await PersonalVault.open(original,password);
+   if(session!==epoch||!locked)return;
+   if(PersonalVault.read()!==original)throw Error("The vault changed. Please try again.");
+   // Validate before touching the legacy database.
+   opened.data=clean(opened.data);
+  }else{
+   const raw=PersonalVault.legacy(),data=raw===null?blank():clean(JSON.parse(raw));
+   const created=await PersonalVault.create(password,JSON.stringify(data));
+   if(session!==epoch||!locked)return;
+   // Do not replace a newer vault or discard data written by an older app tab.
+   if(PersonalVault.legacy()!==raw)throw Error("Old app data changed. Close other Personal AI tabs and try again.");
+   recordRaw=PersonalVault.commit(null,created.record);
+   opened={key:created.key,salt:created.salt,data};
+  }
+  let cleanupFailed=false;
+  try{PersonalVault.removeLegacy();}catch{cleanupFailed=true;}
+  authBusy=false;
+  sessionReady(opened);
+  status(cleanupFailed?"Encrypted vault saved, but the old unencrypted copy could not be removed. Close and reopen the app to retry.":"");
+  toast(exists?"Vault unlocked":"Vault created. Your saved data is now encrypted.");
+ }catch(error){
+  if(session!==epoch)return;
+  // Deliberately do not distinguish incorrect passwords from damaged ciphertext.
+  authBusy=false;refreshRecord();render();
+  const n=$("#vaultStatus");if(n)n.textContent=exists?"Could not unlock. Check your password, or the vault may be damaged.":"Could not create the vault: "+error.message;
+ }finally{if(session===epoch)authBusy=false;}
+}
+function save(){
+ if(locked||!vaultKey)return Promise.resolve(false);
+ const json=JSON.stringify(state),key=vaultKey,salt=vaultSalt,session=epoch;
+ writeQueue=writeQueue.then(async()=>{
+  try{
+   const encrypted=await PersonalVault.seal(key,salt,json);
+   recordRaw=PersonalVault.commit(recordRaw,encrypted);
+   if(isCurrent(session)&&storageError.startsWith("Could not save"))status("");
+   return true;
+  }catch{
+   const message="Could not save your latest edits. Your previous encrypted vault is retained. Export an encrypted backup before closing or locking.";
+   if(isCurrent(session)){status(message);toast("Encrypted save failed.");}
+   else{lockNotice="Some recent edits could not be saved. The previous encrypted version is retained.";}
+   return false;
+  }
+ });
+ return writeQueue;
+}
+async function lockVault(reason="Vault locked."){
+ if(locked)return;
+ clearTimeout(idleTimer);clearInterval(clockTimer);
+ const hadError=storageError.startsWith("Could not save");
+ locked=true;locking=true;epoch++;lastActivity=0;lockNotice=hadError?"Some recent edits may not have been saved. The previous encrypted version is retained.":reason;
+ // Clear immediately; pending encryption jobs own their captured snapshots.
+ vaultKey=null;vaultSalt=null;state=blank();photo=null;token="";busy=false;
+ cityQuery="";newsQuery="";weatherResult="";newsResult="";liveRequest++;
+ for(const controller of networkRequests)controller.abort();networkRequests.clear();
+ clearTimeout(toastTimer);const t=$("#toast");t.textContent="";t.classList.remove("visible");
+ status("");render();window.scrollTo(0,0);
+ await writeQueue;
+ locking=false;refreshRecord();render();
+}
+async function exportVault(){
+ if(locked||!vaultKey)return;const session=epoch,key=vaultKey,salt=vaultSalt,json=JSON.stringify(state);
+ try{const encrypted=await PersonalVault.seal(key,salt,json);if(!isCurrent(session))return;
+ const url=URL.createObjectURL(new Blob([JSON.stringify(encrypted,null,2)],{type:"application/json"}));
+ const a=document.createElement("a");a.href=url;a.download="PersonalAI-encrypted-backup-"+new Date().toISOString().slice(0,10)+".json";a.click();
+ setTimeout(()=>URL.revokeObjectURL(url),30000);toast("Encrypted backup created.");}catch{if(isCurrent(session))toast("Could not create encrypted backup.");}
+}
+async function restoreBackup(file,password,session){
+ if(!file||!isCurrent(session))return;
+ if(file.size>15*1024*1024)throw Error("Backup is too large.");
+ const raw=JSON.parse(await file.text());if(!isCurrent(session))return;
+ let restored;
+ if(raw?.format==="personalai-vault"){if(!password)throw Error("Enter your backup password before selecting an encrypted backup.");restored=(await PersonalVault.open(raw,password)).data;}
+ else restored=raw;
+ const updated=clean(restored);if(!isCurrent(session))return;
+ if(!confirm("Replace all current chats, tasks and notes with this backup?"))return;
+ state=updated;render();const ok=await save();if(isCurrent(session)&&ok)toast("Backup imported and encrypted.");
+}
+function resetVault(){
+ if(!locked||authBusy||locking)return;
+ if(prompt("This permanently deletes this browser's encrypted vault. It cannot recover your password. Type ERASE to continue.")!=="ERASE")return;
+ try{PersonalVault.reset();epoch++;refreshRecord();lockNotice="The local vault was erased. You can create a new password.";render();}
+ catch{lockNotice="Unable to erase the local vault. Try again.";render();}
+}
 function toast(text){const t=$("#toast");t.textContent=text;t.classList.add("visible");clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.classList.remove("visible"),4000);}
-function setRoute(name){route=name;render();window.scrollTo(0,0);view.focus({preventScroll:true});}
+function setRoute(name){if(locked)return;route=name;render();window.scrollTo(0,0);view.focus({preventScroll:true});}
 function badge(){const el=$("#connectionBadge");el.textContent=token?"● Mac AI":"● Local";el.classList.toggle("online",!!token);}
 function macAllowed(){return (location.protocol==="https:"&&location.hostname.endsWith(".ts.net"))||(["127.0.0.1","localhost"].includes(location.hostname)&&location.port==="8765");}
 const tile=(name,symbol,title,sub)=>`<button class="tile" data-route="${name}"><span class="glyph" aria-hidden="true">${symbol}</span><strong>${title}</strong><small>${sub}</small></button>`;
@@ -44,7 +166,8 @@ ${token?`<div><label for="photo" class="hint">Optional photo (JPEG/PNG)</label><
 function settings(){return `<h1>Settings</h1><section class="panel"><h2>AI connection</h2><p>${token?"Connected to your Mac.":"No AI model connected."}</p>
 ${macAllowed()?`<form id="connectForm" class="fields"><label for="accessToken">Private Mac access token</label><input id="accessToken" type="password" maxlength="64" autocomplete="off" spellcheck="false" placeholder="64-character token from Terminal" required><button class="primary" type="submit">Connect to Mac AI</button><p class="status" id="connectStatus"></p></form>${token?'<button data-action="disconnect" class="ghost">Disconnect</button>':""}`:'<p class="hint">For real AI chat and photo analysis, open the private Mac-hosted version using the MacWeb instructions in the ZIP. The public website never accepts an API key or Mac token.</p>'}
 <p class="hint">The Mac connection uses a locally installed model, not a paid OpenAI API. The Mac must be awake and connected. The token is kept only in this open app session.</p></section>
-<section class="panel"><h2>Keep your data</h2><p class="hint">Chats, tasks and notes are stored on this browser. They do not sync automatically. Backups contain private text; keep them safe.</p><div class="toolbar"><button data-action="export" class="primary">Export backup</button><button data-action="import">Import backup</button></div><input type="file" id="backupInput" accept="application/json,.json" hidden><button data-action="erase" class="danger" ${busy?"disabled":""}>Erase local data</button></section>
+<section class="panel"><h2>Vault security</h2><p class="hint">Chats, tasks and notes are encrypted in this browser with your vault password. Locks after 5 minutes of inactivity. Lock manually anytime. The password cannot be recovered.</p><button data-action="lock" class="primary">🔒 Lock now</button></section>
+<section class="panel"><h2>Keep your data</h2><p class="hint">Encrypted backups require the password used when the backup was created. They do not sync automatically.</p><button data-action="export" class="primary">Export encrypted backup</button><div class="fields" style="margin-top:14px"><div><label for="backupPassword">Backup password (encrypted imports only)</label><input id="backupPassword" type="password" maxlength="128" autocomplete="off" spellcheck="false" placeholder="Password from the backup"></div><button data-action="import">Import backup</button></div><p class="hint">Older plain-text backups can also be imported; they are encrypted when saved here. Keep or delete old backup files securely yourself.</p><input type="file" id="backupInput" accept="application/json,.json" hidden><button data-action="erase" class="danger" ${busy?"disabled":""}>Erase local data</button></section>
 <section class="panel"><h2>Install on iPhone</h2><p>Open this site in Safari. Tap Share → Add to Home Screen → Open as Web App → Add.</p><p class="hint">No Developer Mode required. An internet connection is needed for updates and live lookups. The app shell can work offline after its first successful load. Clearing Safari data can remove your records.</p></section>`;}
 const zones=[["Your device",Intl.DateTimeFormat().resolvedOptions().timeZone||"UTC"],["New York","America/New_York"],["Chicago","America/Chicago"],["Los Angeles","America/Los_Angeles"],["London","Europe/London"],["India","Asia/Kolkata"],["Tokyo","Asia/Tokyo"],["UTC","UTC"]];
 function live(){return `<h1>Live information</h1><p class="muted">Look up current information when you need it.</p><div class="toolbar live-tabs">${["weather","news","clock"].map(t=>`<button data-live="${t}" class="${liveTab===t?"active":""}" aria-pressed="${liveTab===t}">${t[0].toUpperCase()+t.slice(1)}</button>`).join("")}</div>
@@ -52,6 +175,8 @@ ${liveTab==="weather"?`<form id="weatherForm" class="panel fields"><label for="c
 function tick(){if(!$("#clock"))return;const d=new Date();$("#clock").textContent=new Intl.DateTimeFormat(undefined,{timeStyle:"medium",timeZone:timezone}).format(d);$("#clockDate").textContent=new Intl.DateTimeFormat(undefined,{dateStyle:"full",timeZone:timezone}).format(d);}
 function render(){
  clearInterval(clockTimer);
+ document.body.classList.toggle("locked",locked);
+ if(locked){view.innerHTML=lockScreen();return;}
  document.querySelectorAll(".tabbar button").forEach(b=>b.dataset.route===route?b.setAttribute("aria-current","page"):b.removeAttribute("aria-current"));badge();
  view.innerHTML=({home,tasks,chat,memory:notes,live,settings}[route]||home)();
  if(route==="live"&&liveTab==="clock"){tick();clockTimer=setInterval(tick,1000);}
@@ -70,11 +195,11 @@ function answer(text){
  return "I can handle local commands such as “Add task: …”, “Remember: …”, “List tasks”, “List notes”, “Weather in …”, and “What time is it?”. For general AI conversations, connect your private Mac in Settings.";
 }
 async function jsonFetch(url,options={},timeout=15000){
- const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),timeout);
- try{const res=await fetch(url,{...options,signal:controller.signal,redirect:"error",cache:"no-store",credentials:"omit"});let data;try{data=await res.json();}catch{throw Error("The service did not return readable data.");}if(!res.ok)throw Error(data.error&&typeof data.error==="string"?data.error:"Service returned HTTP "+res.status+".");return data;}finally{clearTimeout(timer);}
+ const controller=new AbortController();networkRequests.add(controller);const timer=setTimeout(()=>controller.abort(),timeout);
+ try{const res=await fetch(url,{...options,signal:controller.signal,redirect:"error",cache:"no-store",credentials:"omit"});let data;try{data=await res.json();}catch{throw Error("The service did not return readable data.");}if(!res.ok)throw Error(data.error&&typeof data.error==="string"?data.error:"Service returned HTTP "+res.status+".");return data;}finally{clearTimeout(timer);networkRequests.delete(controller);}
 }
 async function sendChat(){
- if(busy)return;const text=$("#prompt").value.trim();if(!text)return;
+ if(locked||busy)return;const session=epoch;const text=$("#prompt").value.trim();if(!text)return;
  const include=$("#includeHistory")?.checked;const currentToken=token, currentPhoto=photo;
  if(currentToken&&!confirm("Send your message"+(currentPhoto?", selected photo":"")+(include&&!currentPhoto?", and recent chat context":"")+" to your private Mac?"))return;
  const history=include&&!currentPhoto?state.messages.slice(-10).map(m=>({role:m.role,text:m.text.slice(0,4800)})):[];
@@ -85,14 +210,15 @@ async function sendChat(){
  try{
  const body={task:currentPhoto?"vision":"chat",model:"balanced",prompt:text,history};if(currentPhoto)body.photo=currentPhoto;
  const data=await jsonFetch("./v1/local-assist",{method:"POST",headers:{"Authorization":"Bearer "+currentToken,"Content-Type":"application/json"},body:JSON.stringify(body)},285000);
+ if(!isCurrent(session))return;
  if(typeof data.text!=="string"||!data.text.trim())throw Error("The Mac returned no answer.");
  state.messages.push({role:"assistant",text:data.text.slice(0,30000),model:data.model||"Mac AI"});
- }catch(e){state.messages.push({role:"assistant",text:"Mac connection failed: "+(e.name==="AbortError"?"Request timed out.":e.message),model:"Connection status"});}
- finally{busy=false;save();if(route==="chat")render();else toast("Mac request finished.");}
+ }catch(e){if(!isCurrent(session))return;state.messages.push({role:"assistant",text:"Mac connection failed: "+(e.name==="AbortError"?"Request timed out.":e.message),model:"Connection status"});}
+ finally{if(isCurrent(session)){busy=false;save();if(route==="chat")render();else toast("Mac request finished.");}}
 }
 function safeLink(raw){try{let u=new URL(raw);return u.protocol==="https:"?u.href:null;}catch{return null;}}
 function weatherName(code){return ({0:"Clear",1:"Mostly clear",2:"Partly cloudy",3:"Overcast",45:"Fog",48:"Freezing fog",51:"Light drizzle",53:"Drizzle",55:"Heavy drizzle",61:"Light rain",63:"Rain",65:"Heavy rain",71:"Light snow",73:"Snow",75:"Heavy snow",80:"Rain showers",81:"Rain showers",82:"Heavy showers",95:"Thunderstorm",96:"Thunderstorm with hail",99:"Thunderstorm with hail"})[code]||"Weather conditions";}
-function updateLive(kind,html,req){if(req!==liveRequest)return;if(kind==="weather"){weatherResult=html;if($("#weatherResult"))$("#weatherResult").innerHTML=html;}else{newsResult=html;if($("#newsResult"))$("#newsResult").innerHTML=html;}}
+function updateLive(kind,html,req){if(locked||req!==liveRequest)return;if(kind==="weather"){weatherResult=html;if($("#weatherResult"))$("#weatherResult").innerHTML=html;}else{newsResult=html;if($("#newsResult"))$("#newsResult").innerHTML=html;}}
 async function lookupCities(){
  cityQuery=$("#city").value.trim();if(!cityQuery)return;
  const req=++liveRequest;updateLive("weather",'<p class="status">Finding cities…</p>',req);
@@ -124,16 +250,19 @@ async function lookupNews(){
  }catch{updateLive("news",'<p class="warning">The direct news service is unavailable or rate-limited. Use the external news search below.</p>'+fallback,req);}
 }
 async function preparePhoto(file,input){
- if(!file)return;
+ if(!file||locked)return;const session=epoch;
  if(!["image/jpeg","image/png"].includes(file.type)||file.size>20*1024*1024){input.value="";$("#photoStatus").textContent="Select a JPEG or PNG under 20 MB.";return;}
  try{
  const url=URL.createObjectURL(file);const img=new Image();try{img.src=url;await img.decode();}finally{URL.revokeObjectURL(url);}
+ if(!isCurrent(session))return;
  const scale=Math.min(1,1600/Math.max(img.width,img.height));const canvas=document.createElement("canvas");canvas.width=Math.max(1,Math.round(img.width*scale));canvas.height=Math.max(1,Math.round(img.height*scale));const ctx=canvas.getContext("2d");ctx.fillStyle="white";ctx.fillRect(0,0,canvas.width,canvas.height);ctx.drawImage(img,0,0,canvas.width,canvas.height);
  const data=canvas.toDataURL("image/jpeg",0.8).split(",")[1];if(data.length>5_400_000)throw Error("Photo too large.");photo=data;if($("#photoStatus"))$("#photoStatus").textContent="Photo ready. Sent only when you approve the message.";
- }catch{photo=null;if($("#photoStatus"))$("#photoStatus").textContent="Could not prepare this photo.";}
+ }catch{if(!isCurrent(session))return;photo=null;if($("#photoStatus"))$("#photoStatus").textContent="Could not prepare this photo.";}
 }
 view.addEventListener("submit",async e=>{
  e.preventDefault();
+ if(e.target.id==="vaultForm"){await authenticate();return;}
+ if(locked)return;
  switch(e.target.id){
  case "taskForm":{const t=$("#taskText").value.trim();if(t){addTask(t);render();$("#taskText").focus();toast("Task added");}break;}
  case "noteForm":{const title=$("#noteTitle").value.trim(),body=$("#noteBody").value.trim();if(!title||!body)return;const existing=state.notes.find(n=>n.id===$("#editNoteID").value);if(existing){existing.title=title;existing.body=body;save();}else addNote(title,body);render();toast("Note saved");break;}
@@ -142,13 +271,15 @@ view.addEventListener("submit",async e=>{
  case "newsForm":await lookupNews();break;
  case "connectForm":{
  if(!macAllowed())return;
- const key=$("#accessToken").value.trim();if(!/^[a-f0-9]{64}$/.test(key)){$("#connectStatus").textContent="Enter the 64-character token printed on your Mac.";return;}
+ const session=epoch;const key=$("#accessToken").value.trim();if(!/^[a-f0-9]{64}$/.test(key)){$("#connectStatus").textContent="Enter the 64-character token printed on your Mac.";return;}
  const status=$("#connectStatus");status.textContent="Checking private Mac…";const btn=e.target.querySelector("button");btn.disabled=true;
- try{const d=await jsonFetch("./v1/status",{headers:{Authorization:"Bearer "+key}});if(d.status!=="mac-local-ready-v31")throw Error("Unexpected gateway response.");token=key;photo=null;render();toast("Mac AI connected");}catch(err){status.textContent="Connection failed: "+err.message;btn.disabled=false;}break;}
+ try{const d=await jsonFetch("./v1/status",{headers:{Authorization:"Bearer "+key}});if(!isCurrent(session))return;if(d.status!=="mac-local-ready-v31")throw Error("Unexpected gateway response.");token=key;photo=null;render();toast("Mac AI connected");}catch(err){if(!isCurrent(session))return;status.textContent="Connection failed: "+err.message;btn.disabled=false;}break;}
  }
 });
 document.addEventListener("click",e=>{
  const b=e.target.closest("button");if(!b)return;const d=b.dataset;
+ if(locked){if(d.action==="reset-vault")resetVault();if(d.action==="retry-vault"){refreshRecord();render();}return;}
+ if(d.action==="lock"){if(storageError&&!confirm("Recent edits may not have been saved. Lock anyway?"))return;void lockVault();return;}
  if(d.route){setRoute(d.route);return;}if(d.live){liveTab=d.live;render();return;}
  if(d.prompt){$("#prompt").value=d.prompt;$("#prompt").focus();return;}
  if(d.lat){forecast(b);return;}
@@ -160,17 +291,31 @@ document.addEventListener("click",e=>{
  case "clear-chat":if(!busy&&confirm("Clear your conversation history?")){photo=null;state.messages=[];save();render();}break;
  case "disconnect":token="";photo=null;render();toast("Disconnected");break;
  case "remove-photo":{photo=null;const p=$("#prompt").value;render();$("#prompt").value=p;break;}
- case "export":{const url=URL.createObjectURL(new Blob([JSON.stringify(state,null,2)],{type:"application/json"}));const a=document.createElement("a");a.href=url;a.download="PersonalAI-backup-"+new Date().toISOString().slice(0,10)+".json";a.click();setTimeout(()=>URL.revokeObjectURL(url),30000);break;}
+ case "export":void exportVault();break;
  case "import":if(!busy)$("#backupInput").click();else toast("Wait for the Mac request to finish.");break;
  case "erase":if(!busy&&confirm("Erase all local chats, tasks and notes? This cannot be undone without a backup.")){state=blank();save();render();toast("Local data erased");}break;
  }
 });
 view.addEventListener("change",async e=>{
- const el=e.target;
+ if(locked)return;const el=e.target;
  if(el.dataset.toggle){const t=state.tasks.find(x=>x.id===el.dataset.toggle);if(t){t.done=el.checked;save();render();}}
  if(el.id==="timezone"){timezone=el.value;tick();}
  if(el.id==="photo"){photo=null;await preparePhoto(el.files[0],el);}
- if(el.id==="backupInput"){try{const f=el.files[0];if(!f)return;if(f.size>15*1024*1024)throw Error("Backup is too large.");const obj=clean(JSON.parse(await f.text()));if(confirm("Replace all local chats, tasks and notes with this backup?")){state=obj;save();render();toast("Backup imported");}}catch(err){toast("Could not import backup: "+err.message);}finally{el.value="";}}
+ if(el.id==="backupInput"){const session=epoch,password=$("#backupPassword")?.value||"";if($("#backupPassword"))$("#backupPassword").value="";try{await restoreBackup(el.files[0],password,session);}catch(err){if(isCurrent(session))toast("Could not import backup. Check the password and file.");}finally{el.value="";}}
+
+});
+for(const event of ["pointerdown","keydown","input","touchstart"])document.addEventListener(event,activity,{passive:true});
+document.addEventListener("visibilitychange",()=>{
+ document.body.classList.toggle("obscured",document.hidden);
+ if(!document.hidden&&!locked&&Date.now()-lastActivity>=IDLE_MS)void lockVault("Locked after inactivity.");
+});
+window.addEventListener("pagehide",()=>{if(!locked)void lockVault("Vault locked.");});
+window.addEventListener("pageshow",()=>{document.body.classList.remove("obscured");if(!locked&&Date.now()-lastActivity>=IDLE_MS)void lockVault("Locked after inactivity.");});
+window.addEventListener("storage",event=>{
+ if(event.key===PersonalVault.STORAGE||event.key===null){
+  if(!locked)void lockVault("The vault changed in another tab. Unlock it again.");
+  else if(!locking){epoch++;authBusy=false;refreshRecord();render();}
+ }else if(event.key===PersonalVault.LEGACY&&!locked){void lockVault("An older app tab wrote unencrypted data. Close the old tab before unlocking again.");}
 });
 render();
 if("serviceWorker" in navigator&&window.isSecureContext)navigator.serviceWorker.register("./sw.js").catch(()=>{});

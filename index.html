@@ -2,6 +2,8 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://geocoding-api.open-meteo.com https://api.open-meteo.com https://api.gdeltproject.org; object-src 'none'; base-uri 'self'; form-action 'self'">
+  <meta name="referrer" content="no-referrer">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#f4f5f8">
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -10,16 +12,16 @@
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
   <link rel="icon" href="./icons/icon-192.png">
-  <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./styles.css?v=2">
   <title>Personal AI</title>
 </head>
-<body>
+<body class="locked">
   <div class="app">
     <header class="masthead">
-      <div class="brand"><img src="./icons/icon-192.png" alt="" width="42" height="42"><div><strong>Personal AI</strong><span>Web edition</span></div></div>
-      <button class="connection" data-route="settings" id="connectionBadge" type="button">● Local</button>
+      <div class="brand"><img src="./icons/icon-192.png" alt="" width="42" height="42"><div><strong>Personal AI</strong><span>Secure web edition</span></div></div>
+      <div class="header-actions"><button class="lock-control" data-action="lock" type="button" aria-label="Lock Personal AI">🔒 Lock</button><button class="connection" data-route="settings" id="connectionBadge" type="button">● Local</button></div>
     </header>
-    <main id="view" tabindex="-1" aria-label="Personal AI content"></main>
+    <p id="storageStatus" role="alert" hidden></p><main id="view" tabindex="-1" aria-label="Personal AI content"><p>Loading secure vault…</p></main>
     <nav class="tabbar" aria-label="Main navigation">
       <button type="button" data-route="home"><span aria-hidden="true">⌂</span>Home</button>
       <button type="button" data-route="chat"><span aria-hidden="true">✧</span>Assistant</button>
@@ -30,6 +32,7 @@
     <div id="toast" role="status" aria-live="polite"></div>
   </div>
   <noscript>This web app requires JavaScript. Enable it in Safari to continue.</noscript>
-  <script src="./app.js" defer></script>
+  <script src="./vault.js?v=2" defer></script>
+  <script src="./app.js?v=2" defer></script>
 </body>
 </html>
