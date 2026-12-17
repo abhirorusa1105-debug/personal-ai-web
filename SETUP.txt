@@ -1,0 +1,63 @@
+OPTIONAL MAC AI SETUP — PERSONAL AI WEB
+======================================
+You need a Mac able to run Ollama, Python 3.9+, and a private Tailscale
+connection. The Mac must be on and awake for the iPhone to access AI.
+This is not required for the simple public website.
+
+1. Download Ollama for Mac: https://ollama.com/download/mac
+   Follow the installer. In Terminal, check python3 --version.
+   If Python is missing, install it from https://www.python.org/downloads/macos/
+2. Quit Ollama completely. Open Terminal, run these two commands separately:
+   launchctl setenv OLLAMA_NO_CLOUD 1
+   launchctl setenv OLLAMA_HOST 127.0.0.1:11434
+   Reopen Ollama from Applications. Run:
+   ollama pull gemma3:4b
+   Wait for the model download. The model is several GB; ensure you have
+   adequate disk space and memory. Avoid using cloud model tags.
+3. Install Tailscale on Mac and iPhone:
+   https://tailscale.com/download
+   Sign in to the same personal tailnet/account on both devices. Turn
+   Tailscale on. Its Personal plan is free for eligible personal use.
+4. Stop any previous PersonalAI Mac gateway (Control+C in that Terminal),
+   so port 8765 is free. In a new Terminal, type python3 followed by a
+   space; drag the MacWeb/server.py file from Finder into Terminal.
+   Press Return. Keep this Terminal open. It shows a private Mac access
+   token, and a local address. Never share the token, upload it, or paste
+   it into a public website. It is stored privately on your Mac.
+5. Open a SECOND Terminal window. Run:
+   tailscale serve --bg --https=443 http://127.0.0.1:8765
+   Follow any instructions to enable HTTPS on your tailnet. If the
+   tailscale command is not found, use the Tailscale CLI setup instructions:
+   https://tailscale.com/docs/reference/tailscale-cli
+   The Serve command should print a private HTTPS address ending .ts.net.
+   Do not use Tailscale Funnel or expose ports directly to the internet.
+   Keep this private tailnet limited to people/devices you trust.
+6. On iPhone with Tailscale connected, open that private HTTPS URL in
+   Safari (not the http://127.0.0.1 address, which is only for the Mac).
+   Choose Share > Add to Home Screen > Open as Web App > Add.
+7. In Personal AI, tap the Local connection badge at the top. In Settings
+   paste the private Mac token from Step 4 into the secure field. Tap
+   Connect to Mac AI. The app needs the token again after a reload.
+8. Tap Assistant and type a question. Approve the prompt before it is
+   sent to your Mac. You may attach a JPEG or PNG to analyze, or opt in
+   to sending recent chat context. The model is local Gemma 3 4B, not
+   ChatGPT. No external AI provider API is used in this workflow.
+   Live weather/news searches use external services independently.
+9. To stop the private service, run tailscale serve reset in Terminal,
+   then press Control+C in your Python server Terminal.
+
+Troubleshooting:
+- If connection fails, check that Tailscale is connected on both devices,
+  the Mac is awake, Ollama is open, the Python server is running, and that
+  you opened the exact private HTTPS address printed by Tailscale Serve.
+- Local testing: visit http://127.0.0.1:8765/ on the Mac.
+- Confirm "ollama list" shows gemma3:4b. No need to buy an OpenAI API key.
+- You can stop using Mac AI at any time and retain your local tasks/notes.
+- This release was checked with simulated model responses, not real
+  inference on your Mac or installation on an actual iPhone. A full browser
+  test was unavailable in the build environment.
+
+Official documentation:
+https://docs.ollama.com/macos
+https://tailscale.com/pricing
+https://tailscale.com/docs/reference/tailscale-cli/serve
